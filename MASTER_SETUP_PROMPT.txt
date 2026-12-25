@@ -1,0 +1,134 @@
+CONTROL-ROOM RECEIVER SETUP - paste this whole file into opencode on the master PC
+==================================================================================
+
+TASK
+Set up this Windows PC as the control-room receiver for a dashcam live stream.
+A laptop ("darshan", tailnet 100.117.72.123) runs MediaMTX locally and pushes the
+dashcam feed over Tailscale with ffmpeg (-c copy) to:
+
+    rtsp://<THIS-PC-TAILSCALE-IP>:8554/dashcam
+    publisher user: dashcam   password: <PUBLISHER_PASSWORD>
+
+Requirements: authenticate publishers and viewers, record continuously in 1-hour
+segments for 7 days, TCP transport only, start automatically at logon, and open
+the firewall ONLY to the tailnet (100.64.0.0/10). Do not modify any existing
+services, ports or applications on this PC. Do not expose port 8554 beyond the
+tailnet.
+
+STEP 1 - TAILSCALE
+- Install Tailscale if missing, sign in to the same tailnet as "darshan"
+  (tailnet tail30ae81.ts.net).
+- Run: tailscale ip -4    -> note this PC's 100.x.y.z address (needed by the laptop).
+- In the Tailscale admin console disable key expiry for this machine so the
+  link survives reboots (the laptop is unattended).
+- Run: tailscale status    -> darshan at 100.117.72.123 must be listed.
+
+STEP 2 - MEDIAMTX v1.22.1
+- Download the Windows amd64 zip:
+  https://github.com/bluenviron/mediamtx/releases/download/v1.22.1/mediamtx_v1.22.1_windows_amd64.zip
+- Expand to C:\dashcam-master\mediamtx so that these exist:
+  C:\dashcam-master\mediamtx\mediamtx.exe
+  C:\dashcam-master\mediamtx\mediamtx.yml
+- Check port 8554 is free: Get-NetTCPConnection -LocalPort 8554
+  If it is taken, use 8555 instead and apply that port consistently in the YAML,
+  the firewall rule, the test commands and the report.
+
+STEP 3 - CONFIGURATION
+Replace C:\dashcam-master\mediamtx\mediamtx.yml with exactly this YAML
+(2-space indentation matters):
+
+---8<---
+logLevel: info
+logDestinations: [stdout]
+rtspAddress: :8554
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+authMethod: internal
+authInternalUsers:
+  - user: dashcam
+    pass: <PUBLISHER_PASSWORD>
+    ips: []
+    permissions:
+      - action: publish
+        path: dashcam
+  - user: viewer
+    pass: <VIEWER_PASSWORD>
+    ips: []
+    permissions:
+      - action: read
+        path: dashcam
+
+paths:
+  dashcam:
+    record: yes
+    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f%z
+    recordFormat: fmp4
+    recordSegmentDuration: 1h
+    recordDeleteAfter: 168h
+---8<---
+
+STEP 4 - FIREWALL (admin PowerShell)
+New-NetFirewallRule -DisplayName "MediaMTX Dashcam RTSP" -Direction Inbound `
+  -Protocol TCP -LocalPort 8554 -RemoteAddress 100.64.0.0/10 -Action Allow
+(Use 8555 instead of 8554 if you changed the port.)
+
+STEP 5 - TEST LAUNCH
+& C:\dashcam-master\mediamtx\mediamtx.exe C:\dashcam-master\mediamtx\mediamtx.yml
+Expected log: "listener opened on :8554" and no configuration errors.
+Leave it running for now.
+
+STEP 6 - AUTOSTART (pick ONE method, not both)
+Method A - Startup folder shortcut:
+  Create C:\dashcam-master\mediamtx\run_master.bat containing:
+  @echo off
+  cd /d C:\dashcam-master\mediamtx
+  mediamtx.exe mediamtx.yml >> mediamtx-run.log 2>&1
+  Create a shortcut to run_master.bat in shell:startup with WindowStyle 7 (minimized).
+Method B - Scheduled task (admin):
+  schtasks /Create /F /TN "MediaMTX Dashcam Receiver" /SC ONLOGON /RL HIGHEST `
+    /TR "C:\dashcam-master\mediamtx\run_master.bat"
+Verify exactly one autostart entry exists.
+
+STEP 7 - VERIFY THE LINK (asks the laptop operator to start the push first)
+On this PC run:
+  ffprobe -v error -rtsp_transport tcp -timeout 10000000 ^
+    -i rtsp://viewer:<VIEWER_PASSWORD>@127.0.0.1:8554/dashcam ^
+    -show_entries stream=codec_name,width,height -of json
+Expected: h264 1280x720 plus pcm_alaw (or aac). "401 Unauthorized" means wrong
+credentials; "404" means the laptop is not pushing yet.
+Then confirm a growing file exists under:
+  C:\dashcam-master\mediamtx\recordings\dashcam\
+A 1-hour fmp4 segment is written and older-than-7-days files are deleted.
+Disk usage is about 1.7 GB per hour - keep at least 20 GB free.
+
+STEP 8 - REPORT BACK
+1) This PC's Tailscale IP (100.x.y.z)
+2) Output of: tailscale status
+3) ffprobe result from step 7 and the recorded file path/size
+4) Final viewer URL for VLC:
+   rtsp://viewer:<VIEWER_PASSWORD>@<THIS-PC-TAILSCALE-IP>:8554/dashcam
+5) Whether any port other than 8554 had to be used
+
+VIEWER CREDENTIALS (read-only): viewer / <VIEWER_PASSWORD>
+PUBLISHER CREDENTIALS (laptop only): dashcam / <PUBLISHER_PASSWORD>
+If you must change either password, report the new values so the laptop can be
+updated. Never open port 8554 to the internet; the firewall rule stays limited
+to 100.64.0.0/10.
+
+LAPTOP-SIDE NOTE (for the operator, not the master agent)
+After the master reports its Tailscale IP:
+- Put the IP into C:\Users\ACER\dashcam-dashboard\master_ip.txt (one line).
+- Double-click "DH_M6 Live" on the laptop desktop. The dashboard starts, the
+  relay starts, and ffmpeg pushes to the master. tailscale.exe must stay online
+  (keep the USB/4G internet connection active while on the camera's Wi-Fi).
+- Stop everything with "DH_M6 Stop"; logon autostart and the 2-minute keepalive
+  task bring it back automatically (unless paused.flag exists).

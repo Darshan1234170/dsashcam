@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+models/
+mediamtx/
+recordings/
+video_analysis/
+vision_events/
+suspect/
+*.log
+*.pid
+server.err
+master_ip.txt
+master_pass.txt
+relay_url.txt
